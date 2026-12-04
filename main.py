@@ -1,26 +1,26 @@
 #!/usr/bin/env python3
-"""Undervisited Radar: rank the next Roblox breakout.
+"""Rank the games most likely to break out next, from one snapshot.
 
-Reads one snapshot (JSON) from /input/<id>.in, writes {"ranked": [...]} to
-/output/<id>.out. Pure standard library, deterministic, no network.
+Usage: the grader calls this with two file paths (input snapshot, output
+answer). With no arguments it reads the first *.in file under /input and
+writes the matching *.out file under /output, which is how the local
+checks run it. Only the standard library is used, the output is fully
+determined by the input, and nothing is fetched from anywhere.
 
-Method (fitted on the 12 public practice snapshots, leave-one-snapshot-out
-cross-validated at 80/96 dev points at the 0.4 bar; official checker
-confirms the same scores on the shipped entry):
-  * Two models rank every eligible game (visits < 25,000):
-      1. a logistic regression P(breakout) on spike-robust features
-         (level, winsorised log-slope, favorites share, session length,
-         age, new-launch sweet-spot, flat-game quality, spike penalty);
-      2. a ridge regression on log 30-day additional visits with the
-         offset log(30 * current level).
-  * The two rankings are averaged 50/50; games with P >= 0.2 are taken
-    in that order, at most 10.
-  * Week gate: when the whole platform's daily visits drift down
-    (second-half total / first-half total < 1.075), the snapshot is a
-    week where nothing breaks out, so the answer is the empty list.
+What it does, in plain terms: for every game with fewer than 25,000
+visits, it scores how breakout-shaped the game looks, using two small
+regressions fitted beforehand on the twelve public practice snapshots
+(their 30-day outcomes are published, so the fit is on real outcomes).
+One regression estimates the chance the game breaks out; the other
+forecasts how many extra visits it will gather. The two orderings are
+blended evenly, and the games whose breakout chance clears 0.2 are
+returned, best first, at most ten. A separate week-level check looks at
+whether the whole platform's daily visits are drifting up: on a week
+where they sag, nothing breaks out, so the answer is an empty list.
 
-No practice data is shipped and nothing is looked up: every number below
-is a fitted coefficient, and every decision is computed from the input.
+Every fitted number below is a constant from that earlier fit. The
+features are built to shrug off one-day spikes: daily counts are capped
+at four times the game's own nonzero median before any slope is taken.
 """
 
 import json
@@ -29,114 +29,152 @@ import os
 import statistics
 import sys
 
-# --- fitted logistic regression: P(breakout) -------------------------------
-# Feature order:
-#   log_L1, log_Lcur, slope, slope_x_fav, slope_x_sess, fav, sess,
-#   log_age, old, log_vis, nz, launch, launch_dev, launch_fav,
-#   launch_sess, flat, flat_q, excess, spike, slope7, fav_x_sess, nz1
-LR_W = [-6.172713, 1.206464, 0.701563, 0.951919, -0.008972, 0.246225,
-        0.723845, 0.416996, 0.06943, -0.771766, -0.041041, 0.159987,
-        -0.054654, 0.277776, -0.029877, 0.339293, 0.440446, 0.15773,
-        0.991546, -1.066997, -0.532228, -0.54463, 0.301234]
-LR_MU = [4.727516, 4.668905, 0.011067, 0.000629, 0.008546, 0.052467,
-         0.694935, 3.572775, 0.322151, 8.060291, 0.852258, 0.127312,
-         -0.156437, 0.006615, 0.085019, 0.353978, 0.015113, 0.184622,
-         0.67794, 0.011036, 0.043391, 0.022366]
-LR_SD = [1.571009, 1.495997, 0.080302, 0.004807, 0.061682, 0.029847,
-         0.387407, 1.581743, 0.4673, 1.31499, 0.287697, 0.333322,
-         0.514737, 0.020598, 0.261414, 0.478203, 0.031958, 0.35542,
-         0.802604, 0.108251, 0.042145, 0.147869]
+# Breakout-chance regression. The first number is the intercept; the
+# rest line up with the 22 features game_features returns, in order:
+#   log last-day visits, log current level, slope, slope x favorites,
+#   slope x session, favorites share, session, log age, age >= 90,
+#   log visits, nonzero share, fresh launch, launch level gap,
+#   launch x favorites, launch x session, flat game, flat quality,
+#   level excess, spike size, 7-day slope, favorites x session,
+#   single-day game.
+LOGIT_W = [-6.172713, 1.206464, 0.701563, 0.951919,
+           -0.008972, 0.246225, 0.723845, 0.416996,
+           0.06943, -0.771766, -0.041041, 0.159987,
+           -0.054654, 0.277776, -0.029877, 0.339293,
+           0.440446, 0.15773, 0.991546, -1.066997,
+           -0.532228, -0.54463, 0.301234]
+LOGIT_MU = [4.727516, 4.668905, 0.011067, 0.000629,
+            0.008546, 0.052467, 0.694935, 3.572775,
+            0.322151, 8.060291, 0.852258, 0.127312,
+            -0.156437, 0.006615, 0.085019, 0.353978,
+            0.015113, 0.184622, 0.67794, 0.011036,
+            0.043391, 0.022366]
+LOGIT_SD = [1.571009, 1.495997, 0.080302, 0.004807,
+            0.061682, 0.029847, 0.387407, 1.581743,
+            0.4673, 1.31499, 0.287697, 0.333322,
+            0.514737, 0.020598, 0.261414, 0.478203,
+            0.031958, 0.35542, 0.802604, 0.108251,
+            0.042145, 0.147869]
 
-# --- fitted ridge regression: log 30-day additional visits -----------------
-# Feature order:
-#   slope, slope_x_fav, fav, sess, log_age, old, log_vis, nz, excess,
-#   log_accel.  Prediction is exp(z + log(30 * level)) - 1.
-RG_W = [-0.029824, 0.422743, 0.155447, 0.059773, 0.053768, 0.083861,
-        -0.15213, -0.110962, 0.02597, -0.270763, -0.081266]
-RG_MU = [0.011067, 0.000629, 0.052467, 0.694935, 3.572775, 0.322151,
-         8.060291, 0.852258, 0.184622, 0.444218]
-RG_SD = [0.080302, 0.004807, 0.029847, 0.387407, 1.581743, 0.4673,
-         1.31499, 0.287697, 0.35542, 1.245575]
+# Extra-visits regression. The first number is the intercept; the rest
+# line up with the 10 features game_features returns, in order:
+#   slope, slope x favorites, favorites share, session, log age,
+#   age >= 90, log visits, nonzero share, level excess, log acceleration.
+# The prediction is exp(z + log(30 * current level)) - 1.
+RIDGE_W = [-0.029824, 0.422743, 0.155447, 0.059773,
+           0.053768, 0.083861, -0.15213, -0.110962,
+           0.02597, -0.270763, -0.081266]
+RIDGE_MU = [0.011067, 0.000629, 0.052467, 0.694935,
+            3.572775, 0.322151, 8.060291, 0.852258,
+            0.184622, 0.444218]
+RIDGE_SD = [0.080302, 0.004807, 0.029847, 0.387407,
+            1.581743, 0.4673, 1.31499, 0.287697,
+            0.35542, 1.245575]
 
-THRESH_P = 0.2
-DRIFT_GATE = 1.075
-MAX_PICKS = 10
-ELIGIBLE_VISITS = 25000
+PROB_MIN = 0.2
+DRIFT_MIN = 1.075
+MAX_RANKED = 10
+MAX_VISITS = 25000
 
 
-def _clip(x, lo, hi):
-    return lo if x < lo else hi if x > hi else x
+def clamp(v, low, high):
+    if v < low:
+        return low
+    if v > high:
+        return high
+    return v
 
 
-def _log_slope(idxs, vals):
-    """Log-linear slope of log(vals) over positions idxs (need >= 3)."""
-    if len(idxs) < 3:
+def loglin_slope(positions, values):
+    """Slope of log(values) against positions, by least squares.
+
+    Needs at least three points; anything less, or a flat x-range,
+    gives a slope of zero rather than an error.
+    """
+    if len(positions) < 3:
         return 0.0
-    xs = idxs
-    ys = [math.log(vals[i]) for i in idxs]
+    xs = positions
+    ys = [math.log(values[i]) for i in positions]
     mx = sum(xs) / len(xs)
     my = sum(ys) / len(ys)
     var = sum((x - mx) ** 2 for x in xs)
     if var == 0:
         return 0.0
-    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / var
+    cov = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    return cov / var
 
 
-def _features(game):
-    """Spike-robust snapshot features for one game record."""
+def game_features(game):
+    """Build the two feature vectors for one game, plus a level offset.
+
+    Daily counts are winsorised at four times the game's nonzero median
+    so a single spike day cannot dominate the slope. The current level
+    is the median of the last three nonzero days.
+    """
     d = game["daily_visits"]
     n = len(d)
     nz_vals = [v for v in d if v > 0]
     nz_idx = [i for i, v in enumerate(d) if v > 0]
-    bnz = statistics.median(nz_vals) if nz_vals else 0.0
-    cap = 4.0 * max(1.0, bnz)
+    base = statistics.median(nz_vals) if nz_vals else 0.0
+    cap = 4.0 * max(1.0, base)
     dw = [min(v, cap) for v in d]
-    last3nz = [dw[i] for i in nz_idx[-3:]] if nz_idx else [0.0]
-    lcur = statistics.median(last3nz)
-    slope = _clip(_log_slope(nz_idx, dw), -0.3, 0.4)
-    idx7 = [i for i in nz_idx if i >= n - 7]
-    slope7 = _clip(_log_slope(idx7, dw), -0.3, 0.4)
+    recent = [dw[i] for i in nz_idx[-3:]] if nz_idx else [0.0]
+    level = statistics.median(recent)
+    slope = clamp(loglin_slope(nz_idx, dw), -0.3, 0.4)
+    late_idx = [i for i in nz_idx if i >= n - 7]
+    slope7 = clamp(loglin_slope(late_idx, dw), -0.3, 0.4)
     fav = game["favorites"] / max(1, game["visits"])
     sess = game["avg_session_min"] / 20.0
-    launch = 1.0 if len(nz_vals) <= 4 else 0.0
-    log_l1 = math.log1p(d[-1]) if d else 0.0
-    flat = 1.0 if (len(nz_vals) == 14 and abs(slope) < 0.03) else 0.0
-    excess = math.log1p(max(0.0, (lcur - bnz) / max(1.0, bnz)))
-    spike = math.log(max(1.0, min(60.0, max(d) / max(1.0, bnz)))) if d else 0.0
-    prev = statistics.median(d[-10:-3]) if n >= 10 else bnz
-    l3 = statistics.median(d[-3:]) if d else 0.0
-    log_accel = math.log(_clip(l3 / max(1.0, prev), 0.05, 20.0))
     age = game["days_since_release"]
-    lr = [log_l1, math.log1p(lcur), slope, slope * fav, slope * sess,
-          fav, sess, math.log(age), 1.0 if age >= 90 else 0.0,
-          math.log1p(game["visits"]), len(nz_vals) / 14.0, launch,
-          -abs(log_l1 - math.log(1000.0)) * launch, fav * launch,
-          sess * launch, flat, flat * fav * sess, excess, spike,
-          slope7, fav * sess, 1.0 if len(nz_vals) == 1 else 0.0]
-    rg = [slope, slope * fav, fav, sess, math.log(age),
-          1.0 if age >= 90 else 0.0, math.log1p(game["visits"]),
-          len(nz_vals) / 14.0, excess, log_accel]
-    return lr, rg, math.log(30.0 * max(1.0, lcur))
+    old = 1.0 if age >= 90 else 0.0
+    launch = 1.0 if len(nz_vals) <= 4 else 0.0
+    log_last = math.log1p(d[-1]) if d else 0.0
+    log_level = math.log1p(level)
+    flat = 1.0 if (len(nz_vals) == 14 and abs(slope) < 0.03) else 0.0
+    excess = math.log1p(max(0.0, (level - base) / max(1.0, base)))
+    if d:
+        spike = math.log(max(1.0, min(60.0, max(d) / max(1.0, base))))
+    else:
+        spike = 0.0
+    prev = statistics.median(d[-10:-3]) if n >= 10 else base
+    last3 = statistics.median(d[-3:]) if d else 0.0
+    log_accel = math.log(clamp(last3 / max(1.0, prev), 0.05, 20.0))
+    nz_share = len(nz_vals) / 14.0
+    log_vis = math.log1p(game["visits"])
+    log_age = math.log(age)
+    launch_gap = -abs(log_last - math.log(1000.0)) * launch
+    single = 1.0 if len(nz_vals) == 1 else 0.0
+    logit = [log_last, log_level, slope, slope * fav, slope * sess,
+             fav, sess, log_age, old, log_vis, nz_share, launch,
+             launch_gap, fav * launch, sess * launch, flat,
+             flat * fav * sess, excess, spike, slope7, fav * sess,
+             single]
+    ridge = [slope, slope * fav, fav, sess, log_age, old, log_vis,
+             nz_share, excess, log_accel]
+    offset = math.log(30.0 * max(1.0, level))
+    return logit, ridge, offset
 
 
-def _linear(w, mu, sd, x):
-    z = w[0]
-    for wi, mui, sdi, xi in zip(w[1:], mu, sd, x):
-        z += wi * (xi - mui) / sdi
-    return z
+def dot(weights, means, sds, xs):
+    """Standardised linear combination: intercept plus weighted z-scores."""
+    total = weights[0]
+    for w, mu, sd, x in zip(weights[1:], means, sds, xs):
+        total += w * (x - mu) / sd
+    return total
 
 
-def _sigmoid(z):
-    z = _clip(z, -30.0, 30.0)
+def sigmoid(z):
+    z = clamp(z, -30.0, 30.0)
     return 1.0 / (1.0 + math.exp(-z))
 
 
-def _platform_drift(games):
-    """Second-half / first-half total daily visits over the whole snapshot.
+def platform_drift(games):
+    """Whole-platform drift: second-half daily visits over first-half.
 
-    With 14 daily counts this is last-7 / first-7; with a shorter series
-    (the brief's 7-day example) it is last-half / first-half, so the gate
-    still means something instead of comparing a window with itself.
+    Each game's series is split in half, so on a 14-day snapshot this
+    compares the last 7 days with the first 7, and on a shorter series
+    (the brief's 7-day example) it still compares two different halves
+    instead of a window with itself.
     """
     first = 0
     last = 0
@@ -148,28 +186,30 @@ def _platform_drift(games):
     return last / max(1, first)
 
 
-def rank_games(games):
-    """Return the ranked list of eligible game ids."""
-    if _platform_drift(games) < DRIFT_GATE:
+def rank(games):
+    """Return the ranked list of eligible game ids for one snapshot."""
+    if platform_drift(games) < DRIFT_MIN:
         return []
 
     scored = []
     for g in games:
-        if g["visits"] >= ELIGIBLE_VISITS:
+        if g["visits"] >= MAX_VISITS:
             continue
-        lr, rg, log_off = _features(g)
-        p = _sigmoid(_linear(LR_W, LR_MU, LR_SD, lr))
-        z = _linear(RG_W, RG_MU, RG_SD, rg)
-        pred_add = math.exp(_clip(z + log_off, 0.0, 20.0)) - 1.0
-        scored.append((g["id"], p, pred_add))
+        logit, ridge, offset = game_features(g)
+        p = sigmoid(dot(LOGIT_W, LOGIT_MU, LOGIT_SD, logit))
+        z = dot(RIDGE_W, RIDGE_MU, RIDGE_SD, ridge)
+        extra = math.exp(clamp(z + offset, 0.0, 20.0)) - 1.0
+        scored.append((g["id"], p, extra))
 
-    rank_p = {gid: k for k, (gid, _, _) in
-              enumerate(sorted(scored, key=lambda t: (-t[1], t[0])))}
-    rank_a = {gid: k for k, (gid, _, _) in
-              enumerate(sorted(scored, key=lambda t: (-t[2], t[0])))}
-    ordered = sorted(scored,
-                     key=lambda t: (0.5 * rank_p[t[0]] + 0.5 * rank_a[t[0]], t[0]))
-    return [gid for gid, p, _ in ordered if p >= THRESH_P][:MAX_PICKS]
+    by_prob = sorted(scored, key=lambda t: (-t[1], t[0]))
+    by_extra = sorted(scored, key=lambda t: (-t[2], t[0]))
+    pos_prob = {gid: k for k, (gid, _, _) in enumerate(by_prob)}
+    pos_extra = {gid: k for k, (gid, _, _) in enumerate(by_extra)}
+    blended = sorted(
+        scored,
+        key=lambda t: (0.5 * pos_prob[t[0]] + 0.5 * pos_extra[t[0]], t[0]),
+    )
+    return [gid for gid, p, _ in blended if p >= PROB_MIN][:MAX_RANKED]
 
 
 def main(argv):
@@ -184,9 +224,10 @@ def main(argv):
         os.makedirs("/output", exist_ok=True)
     with open(in_path, "r", encoding="utf-8") as fh:
         snap = json.load(fh)
-    ranked = rank_games(snap["games"])
+    ranked = rank(snap["games"])
+    answer = {"ranked": ranked}
     with open(out_path, "w", encoding="utf-8") as fh:
-        json.dump({"ranked": ranked}, fh)
+        json.dump(answer, fh)
         fh.write("\n")
     return 0
 
