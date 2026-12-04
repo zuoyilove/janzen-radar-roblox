@@ -149,8 +149,10 @@ to be run at wrap-up after the repo is pushed.
 ## Repo
 
 - URL: https://github.com/zuoyilove/janzen-radar-roblox
-- Commit: (filled after push; verify with `git rev-parse HEAD` and
-  `git ls-remote origin HEAD` — they must match)
+- Commit: 24fcf3387d86036474dd5b4e9f5033fbc4a2d243 (verified 2026-12-04:
+  `git rev-parse HEAD` == `git ls-remote origin HEAD`; this is the
+  commit the NOTES file itself was pushed in — if NOTES is edited again
+  after this, re-verify HEAD at wrap-up and use the ls-remote value)
 - Files: main.py, README.md, LICENSE (MIT), .makefun/owner.json
   ({"wallet":"12Tq77dBJv4oJ4m4Tuapkbm7w7gFop8r5KFpEDVknZqB"}),
   NOTES.md. Total tree well under the 1 MiB cap.
